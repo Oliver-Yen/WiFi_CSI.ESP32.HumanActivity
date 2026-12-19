@@ -1,0 +1,43 @@
+name: Arduino ESP32 compatibility
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run host math and target-branch syntax tests
+        run: ./tests/run_host_checks.sh
+
+  arduino-compile:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        fqbn:
+          - esp32:esp32:esp32
+          - esp32:esp32:esp32s3
+          - esp32:esp32:esp32c3
+          - esp32:esp32:esp32c6
+        example:
+          - CSI_RawMonitor
+          - CSI_JSON_WebServer
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Install ESP32 Arduino core 4.0.0
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@4.0.0
+      - name: Compile example
+        run: >-
+          arduino-cli compile
+          --fqbn "${{ matrix.fqbn }}"
+          --library .
+          "examples/${{ matrix.example }}"
