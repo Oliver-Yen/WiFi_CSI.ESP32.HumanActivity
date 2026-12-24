@@ -1,154 +1,430 @@
-# ESP32CSIGAIN
+#WiFi_CSI.ESP32.HumanActivity 開發者套件/Developers Kit
 
-ESP32 Wi-Fi CSI 接收、I/Q 解碼、活動指數、JSON 輸出與校正式 2D/3D 指紋定位 Arduino Library。
+//這是繁體(正體)中文版的開發文件，若欲參考英文版，請跳至第 219 行。
+//This is the Traditional Chinese (Taiwanese) file of the project, for an English version, please go strait to line 219 .
 
-**目標開發環境：** Arduino-ESP32 4.0.0（基於 ESP-IDF 6.1.1）
+1. 專案目的
+ESP32CSIGAIN 是一個以 Arduino-ESP32 為使用介面的 Wi-Fi Channel State Information（CSI）接收與分析函式庫。它使用 Espressif 的 Wi-Fi CSI API 擷取無線通道資訊，將原始 I/Q 資料轉換成子載波振幅特徵，並提供：
 
-**第一版目標晶片：**
-- 原版 ESP32（例如 ESP32-WROOM-32）
-- ESP32-S3
-- ESP32-C3
-- ESP32-C6
+CSI frame 接收與 metadata 保存。
+I/Q、振幅與相位解碼。
+16 維子載波振幅特徵。
+以環境基準為參考的相對活動指數。
+JSON 輸出。
+以已知位置樣本建立的實驗性 2D／3D CSI 指紋定位。
+本專案不是 Espressif 官方函式庫，也不代表官方硬體 GAIN／AGC 控制功能。
 
-本專案是使用 Espressif 公開 Wi-Fi CSI API 的獨立 Arduino 函式庫，並非 Espressif 官方維護或發佈的 Library。
+2. 支援範圍與版本基準
+項目	v0.1.0 設定
+Arduino core	Arduino-ESP32 4.0.0
+底層 ESP-IDF	6.1.1
+原版 ESP32	目標支援
+ESP32-S3	目標支援
+ESP32-C3	目標支援
+ESP32-C6	目標支援，使用不同 CSI config 欄位
+CSI 最大保存長度	612 bytes
+Callback queue	8 frames
+特徵數量	16
+指紋樣本上限	32，存在 RAM
+「目標支援」代表程式包含對應晶片分支，不等同於已在每一款實體開發板完成驗證。請參閱 COMPATIBILITY.md 的最新驗證狀態。
 
-## 重要限制
+3. 程式碼結構
+.
+├── src/
+│   ├── ESP32CSIGAIN.h
+│   ├── ESP32CSIGAIN.cpp
+│   ├── CSIMath.h
+│   ├── CSIMath.cpp
+│   ├── CSIPositionEstimator.h
+│   └── CSIPositionEstimator.cpp
+├── examples/
+│   ├── CSI_RawMonitor/
+│   │   └── CSI_RawMonitor.ino
+│   └── CSI_JSON_WebServer/
+│       └── CSI_JSON_WebServer.ino
+├── extras/
+│   ├── test_receiver_mock.cpp
+│   └── test_signal_math.cpp
+├── .github/
+│   └── workflows/
+│       ├── arduino-lint.yml
+│       └── arduino-compatibility.yml
+├── library.properties
+├── README.md
+├── ARCHITECTURE.md
+├── COMPATIBILITY.md
+└── CHANGELOG.md
+模組職責
+模組	職責
+ESP32CSIGAIN	Wi-Fi CSI 啟用、callback、佇列、frame 管理、校正、活動指數、Ping 與 JSON
+CSIMath	Q/I 解碼、振幅／相位計算、16 維特徵擷取、距離與活動分數
+CSIPositionEstimator	儲存座標指紋並執行加權 k-nearest-neighbor 比對
+CSI_RawMonitor	將 CSI 資料輸出至序列埠
+CSI_JSON_WebServer	HTTP JSON API、狀態頁、基準校正與指紋擷取
+extras/	不屬於 Arduino library 編譯目標的輔助測試原始碼
+Arduino Library 的正式程式碼應放在 src/。範例應放在 examples/。不要在 Repository 根目錄複製第二份 library source/header，否則容易造成維護分歧或 Library Manager 檢查問題。
 
-1. **本版沒有內含 Espressif 官方硬體 GAIN 控制元件。** `esp_csi_gain_ctrl` 0.1.5 使用依 ESP-IDF 版本和晶片目標分開編譯的預編譯檔，並非可以直接放進一般 Arduino Library 的跨版本原始碼。你之前遇到的 `6.1/esp32s3/libesp_csi_gain_ctrl.a` 缺檔正是這類相容性問題。本 Library 目前只對活動特徵做軟體統計正規化；它不等同於官方 AGC／FFT gain 補償，也不支援強制硬體 gain。JSON 中的 `activity_model` 會明確標示為 `baseline_stddev`。
-2. **1～100 是相對活動指數，不是「活動發生機率」或經校正的真實百分比。** 它代表目前 CSI 振幅特徵相對於基準環境的變化程度。更換路由器、頻道、接收器位置、天線或房間配置後，應重新校正。
-3. **單一 ESP32 到路由器的 CSI link 不會直接量出人的絕對 X/Y/Z 座標。** 本版座標輸出採用指紋比對：在已知位置擷取 CSI 特徵並標上座標，之後比對最接近的校正樣本。3D 需要在不同高度收集資料。定位效果依環境而定，`match_score_percent` 不是機率。
-4. 指紋資料目前存在 RAM，重開機會消失；v0.1.0 最多保存 32 個位置樣本。
-5. CSI callback 在 Wi-Fi task 中執行。本 Library 的 callback 只複製有長度上限的資料到 FreeRTOS queue；解碼、活動計算及 JSON 序列化都在 `update()`／`toJson()` 執行。
+4. 資料處理流程
+Sketch connects Wi-Fi in STA mode
+             |
+             v
+ESP32CSIGAIN::begin()
+             |
+             v
+Configure and enable ESP-IDF Wi-Fi CSI
+             |
+             v
+Wi-Fi task callback
+  - optional BSSID filter
+  - copy metadata and bounded CSI bytes
+  - enqueue frame (queue depth: 8)
+             |
+             v
+ESP32CSIGAIN::update() in loop()
+  - dequeue frames
+  - decode I/Q
+  - calculate subcarrier amplitudes
+  - compress into 16 feature bins
+  - update baseline/activity score
+  - update latest frame
+             |
+       +-----+------+
+       |            |
+       v            v
+    toJson()   fingerprint estimator
+       |            |
+       v            v
+ HTTP / Serial   estimated X/Y/Z
+Callback 設計原則
+Espressif CSI callback 在 Wi-Fi task 執行。因此 callback 只做必要工作：
 
-## 安裝
+檢查資料指標、長度與接收狀態。
+按設定過濾 Access Point BSSID。
+將必要 metadata 和最多 612 bytes CSI payload 複製到固定大小結構。
+以 non-blocking 方式送入 FreeRTOS queue。
+不要在 callback 中執行 JSON 序列化、網路請求、延遲等待、動態配置大型記憶體或完整 DSP 分析。資料處理應放在 Arduino 主迴圈呼叫的 update()。
 
-1. 將此 GitHub 專案下載為 ZIP。
-2. Arduino IDE 選擇 **程式碼 → 匯入程式庫 → 加入 ZIP 程式庫**（不同版本選單文字可能略有差異）。
-3. 選擇下載的 ZIP；若程式庫列表沒有更新，重新啟動 Arduino IDE。
-4. 安裝／選擇 Arduino-ESP32 **4.0.0**，再選擇支援的 ESP32 開發板。
+Queue 深度目前為 8。若主迴圈處理速度不足，frame 可能被丟棄；應觀察 received、dropped 和 invalid 統計值，而不是假設每個封包都會被處理。
 
-不需要 ArduinoJson；本 Library 直接產生 JSON。
+5. CSI 資料格式與數學模組
+原始 I/Q byte
+目前支援的 ESP32、ESP32-S3、ESP32-C3、ESP32-C6 byte-oriented CSI payload 以有號 8-bit 數值交錯保存：
 
-## 最小使用範例
+每個子載波使用兩個 bytes。
+第一個 byte 是虛部 Q。
+第二個 byte 是實部 I。
+振幅：(A = \sqrt{I^2 + Q^2})
+相位：(\phi = \operatorname{atan2}(Q, I))
+當 firstWordInvalid 為 true，解碼器會跳過前兩組 I/Q（4 bytes）。不可將 Q/I 順序顛倒，也不可把 signed byte 當成 unsigned byte。
 
-先由 sketch 連上 Wi-Fi，再呼叫 `begin()`。`begin()` 不負責設定 SSID／密碼，只負責在已連線的 Wi-Fi STA 上啟用 CSI。
+16 維特徵
+extractFeatures() 將可用子載波平均分配到 16 個 bins，每個 bin 保存其平均振幅。此特徵是壓縮後的訊號描述，不是原始 CSI，也不是人體姿態特徵。
 
-```cpp
-#include <WiFi.h>
-#include <ESP32CSIGAIN.h>
+活動指數
+活動指數使用校正期間每個特徵 bin 的平均值與標準差，計算目前特徵相對於基準的偏差，並平滑成 1～100 的整數。
 
-const char *ssid = "YOUR_WIFI_SSID";
-const char *password = "YOUR_WIFI_PASSWORD";
-ESP32CSIGAIN csi;
+1～100 是相對活動指數，不是活動機率或準確率。
+它不是經驗證的人體活動分類器。
+更換 AP、頻道、天線、接收器位置或房間配置後，應重新校正。
+校正期間應維持一致的參考環境。
+指紋定位
+定位器以 16 維特徵向量作為查詢鍵，與已知座標的樣本計算正規化距離，再使用最多 5 個近鄰的加權結果估計 X/Y/Z。
 
-void setup() {
-  Serial.begin(115200);
-  WiFi.mode(WIFI_STA);
-  WiFi.setSleep(false);
-  WiFi.begin(ssid, password);
-  while (WiFi.status() != WL_CONNECTED) delay(250);
+每個 Receiver 最多保存 32 筆樣本。
+樣本只存在 RAM，重開機即消失。
+2D 需要在不同平面位置收集樣本。
+3D 必須在不同高度收集樣本，並一致定義 Z 軸。
+match_score_percent 是相似度分數，不是機率。
+此方法不是 ToF、AoA 或幾何三邊定位。
+6. 公開 API
+API	說明
+begin(config)	在已啟動並連線的 Wi-Fi STA 上啟用 CSI。
+end()	停止 Router Ping、停用 CSI 並釋放 queue。
+update()	從 queue 取出 frame 並更新分析結果；應持續在 loop() 呼叫。
+available()	是否有尚未讀取的新 frame。
+getLatestFrame(frame)	複製最新 CSI frame 與 metadata。
+getLatestFeatures(float[16])	取得 16 維特徵。
+startCalibration(frames)	重新收集指定數量的基準 frame。
+isCalibrated()	是否完成基準校正。
+calibrationProgress()	已收集的校正 frame 數。
+activityPercent()	取得 1～100 相對活動指數。
+startRouterPing(intervalMs)	對 Wi-Fi STA 預設 IPv4 gateway 發送 Ping，以產生回覆封包；最小間隔 20 ms。
+stopRouterPing()	停止 Ping session。
+captureFingerprint(x,y,z)	將目前特徵存成一筆已知座標樣本。
+estimatePosition(result,k)	以 k-nearest-neighbor 估計座標。
+clearFingerprints()	清除 RAM 中的指紋樣本。
+fingerprintCount()	目前指紋筆數。
+getStatistics(out)	取得接收、丟棄與無效 frame 統計。
+lastError()	取得最近一次錯誤訊息。
+toJson(buffer,capacity,includeRawIq)	將狀態序列化為 JSON；成功回傳輸出 byte 數，失敗回傳 0。
+設定結構
+ESP32CSIGAINConfig（別名為 esp32csi::Config）目前包含：
 
-  ESP32CSIGAINConfig cfg;
-  cfg.filterByAccessPoint = true;
-  cfg.calibrationFrames = 100;
-  if (!csi.begin(cfg)) {
-    Serial.println(csi.lastError());
-    return;
-  }
-  // 對預設閘道器持續發 Ping，促使路由器回覆並產生 CSI 封包。
-  if (!csi.startRouterPing(50)) Serial.println(csi.lastError());
-}
+filterByAccessPoint：是否只處理目前連線 AP 的 BSSID，預設 true。
+accessPointBssid[6]：指定 BSSID；全 0 時由目前連線 AP 自動取得。
+calibrationFrames：初始基準校正 frame 數，預設 100。
+begin() 不會替使用者設定 SSID 或密碼。Sketch 必須先連線 Wi-Fi，再呼叫 begin()。
 
-void loop() {
-  csi.update();
-  if (csi.available()) {
-    static char json[4600];
-    if (csi.toJson(json, sizeof(json))) Serial.println(json);
-  }
-  delay(1);
-}
-```
+7. 建置與驗證
+Arduino IDE
+安裝 Arduino-ESP32 4.0.0。
+將 Repository 下載為 ZIP，使用 Arduino IDE 的「加入 ZIP 程式庫」安裝。
+開啟 examples/CSI_RawMonitor/CSI_RawMonitor.ino 或 examples/CSI_JSON_WebServer/CSI_JSON_WebServer.ino。
+填入 Wi-Fi SSID 和密碼。
+選擇目標 ESP32 開發板並編譯、燒錄。
+Arduino CLI
+先安裝 Arduino CLI 與 ESP32 core 4.0.0，再於 Repository 根目錄執行以下編譯命令：
 
-## API 概覽
+arduino-cli compile --fqbn esp32:esp32:esp32 --library . examples/CSI_RawMonitor
+arduino-cli compile --fqbn esp32:esp32:esp32s3 --library . examples/CSI_RawMonitor
+arduino-cli compile --fqbn esp32:esp32:esp32c3 --library . examples/CSI_RawMonitor
+arduino-cli compile --fqbn esp32:esp32:esp32c6 --library . examples/CSI_RawMonitor
 
-| API | 功能 |
-|---|---|
-| `begin(config)` | 註冊 CSI callback 並啟用 CSI；呼叫前須先連上 Wi-Fi STA。 |
-| `startRouterPing(intervalMs)` | Ping Wi-Fi STA 的預設 IPv4 閘道器，產生可供接收 CSI 的回覆封包；最小間隔 20 ms。 |
-| `update()` | 讀取 callback queue、解碼 I/Q、更新特徵與活動指數；應在 `loop()` 持續呼叫。 |
-| `getLatestFrame(frame)` | 取得最新原始 CSI frame 與封包 metadata。 |
-| `getLatestFeatures(float[16])` | 取得 16 組子載波平均振幅特徵。 |
-| `startCalibration(frames)` | 使用接下來 N 個 frame 建立新環境基準。 |
-| `activityPercent()` | 回傳 1～100 的相對活動指數。 |
-| `toJson(buffer, capacity, includeRawIq)` | 輸出目前狀態、來源 MAC、封包 metadata、16 組特徵、統計與座標 JSON；`includeRawIq=true` 時會額外附上原始有號 byte 陣列 `iq`，編碼標記為 `signed_int8_interleaved_q_i`，含原始資料時建議配置至少 4600 bytes。buffer 太小會回傳 0。 |
-| `captureFingerprint(x,y,z)` | 將目前 16 維特徵存為一筆已知座標指紋。 |
-| `estimatePosition(result,k)` | 使用加權 k-nearest-neighbor 指紋比對，估計最近的校正座標。 |
-| `clearFingerprints()` | 清除 RAM 中的定位指紋。 |
-| `end()` | 停止 Ping session 並關閉 CSI。 |
+arduino-cli compile --fqbn esp32:esp32:esp32 --library . examples/CSI_JSON_WebServer
+arduino-cli compile --fqbn esp32:esp32:esp32s3 --library . examples/CSI_JSON_WebServer
+arduino-cli compile --fqbn esp32:esp32:esp32c3 --library . examples/CSI_JSON_WebServer
+arduino-cli compile --fqbn esp32:esp32:esp32c6 --library . examples/CSI_JSON_WebServer
+GitHub Actions
+arduino-lint.yml：執行 Arduino Library specification 與 Library Manager submit preflight 檢查。
+arduino-compatibility.yml：以 Arduino-ESP32 4.0.0 編譯兩個範例，矩陣涵蓋 ESP32、S3、C3、C6。
+CI 編譯成功只表示指定工具鏈下範例可編譯，不代表硬體 CSI 接收、Ping 回覆、活動偵測或定位已在實體裝置驗證。
 
-### I/Q、振幅與相位解碼
+測試資產注意事項
+extras/ 中的兩個 C++ 測試檔是輔助測試資產，不屬於 Arduino library 編譯單元。若要重新啟用 host-side 自動測試，請一併確認測試程式、stub headers 與測試執行腳本的路徑一致；不要只因為測試檔存在就宣稱測試已執行成功。
 
-CSI buffer 以有號 byte 儲存，每個子載波占兩個 byte，順序為**虛部 Q 在前、實部 I 在後**。可對原始 frame 使用獨立解碼器：
-
-```cpp
-ESP32CSIFrame frame;
-ESP32CSIGAINMath::Subcarrier subcarriers[306];
-size_t count = 0;
-if (csi.getLatestFrame(frame)) {
-  ESP32CSIGAINMath::decodeSubcarriers(
-      frame.raw, frame.rawLength, frame.firstWordInvalid != 0,
-      subcarriers, 306, count);
-  // 每個元素具有 I、Q、amplitude 與 phaseRadians。
-}
-```
-
-當 `firstWordInvalid` 為 true，解碼器會略過最前面的 4 bytes（兩組 I/Q）。目前不支援 ESP32-C5／C61 的 12-bit packed CSI 格式；這兩種晶片不在本版支援列表。
-
-## 活動指數基準校正
-
-1. 將接收器與路由器固定在正式使用的位置。
-2. 讓待測房間維持空房或你定義的參考狀態。
-3. 啟動接收器，等待 JSON 中 `calibrated` 變成 `true`（預設 100 frames）。
-4. 開始活動測試並觀察活動指數。
-5. 房間配置或無線設定改變時，重新校正。
-
-演算法會比較 16 組子載波振幅特徵與基準期的平均值／標準差，再將相對偏差平滑成 1～100 的整數。它是啟發式活動指數，不是經驗證的人體活動分類器。
-
-## 2D／3D 指紋定位
-
-WebServer 範例提供 `/capture?x=...&y=...&z=...` 和 `/clear`。
-
-1. 定義座標原點與單位，例如以房間角落為原點、單位採公尺。
-2. 在已知位置收集 CSI，將該位置的座標與特徵一起保存成 fingerprint。
-3. 在房間內不同位置收集多筆樣本。
-4. 若要 3D，需在不同高度收集樣本，並保持 Z 軸定義一致。
-5. 有至少一筆 fingerprint 後，`position.valid` 才會變成 true；`x`、`y`、`z` 會使用你採用的座標單位。
-
-這是無線指紋查詢，不是 ToF／AoA 幾何定位或三邊測量。若人員、家具、路由器、接收器位置或 RF 環境和校正時不同，估計結果可能失效。
-
-## 範例
-
-- `examples/CSI_RawMonitor`：將 CSI JSON 輸出到 Serial Monitor。
-- `examples/CSI_JSON_WebServer`：啟動簡單狀態頁與 `/api/csi` JSON endpoint（包含原始 Q/I bytes 與 16 組振幅特徵），包含基準校正和手動座標指紋收集。
-
-兩個範例都必須先填入 Wi-Fi SSID 和密碼才能上傳。WebServer 範例沒有加入帳號密碼驗證，僅建議在可信任的區域網路中使用，不要直接暴露到公網。
-
-## 編譯驗證
-
-本機已執行 `tests/run_host_checks.sh`：數學單元測試、四種目標的 stub syntax check，以及接收器 mock 整合／JSON parse 測試均通過。這些 mock 測試只驗證程式邏輯和目標分支，不能取代 ESP-IDF header/library 的真實編譯。Arduino-ESP32 4.0.0 的四板、兩個範例編譯已設定 GitHub Actions，須推送到 GitHub 後才能取得實際 CI 結果。
+8. 開發與貢獻規範
+正式 library source/header 只放在 src/。
+可直接由使用者開啟的範例放在 examples/<ExampleName>/。
+不要在根目錄保留重複的 source/header 或範例副本。
+非 Arduino library 編譯內容放在 extras/，並確認不會被當成正式 library source。
+修改 CSI callback 時，維持 callback 短小、非阻塞且避免動態記憶體配置。
+修改 CSI config 時，必須分別檢查 ESP32／S3／C3 與 C6 的 IDF 結構差異。
+修改 I/Q 解碼時，需保留 signed byte、Q-first 順序及 first-word-invalid 行為。
+演算法變更應附上可重現測試，並說明輸入、預期輸出與限制。
+更新功能後，同步檢查 README、CHANGELOG 與 COMPATIBILITY。
+不可將軟體統計正規化稱為 Espressif 硬體 GAIN／AGC。
+9. 已知限制與安全事項
+尚未整合 Espressif 官方 esp_csi_gain_ctrl 預編譯元件；目前只有軟體統計正規化。
+目前 CSI byte 格式不支援 ESP32-C5／C61 的 12-bit packed CSI。
+指紋最多 32 筆且只存在 RAM。
+單一 Wi-Fi CSI link 不會直接輸出人的絕對座標。
+WebServer 範例沒有帳號密碼驗證；僅應用於可信任的區域網路，不要直接暴露到公網。
+不要將 RSSI、活動指數或定位相似度分數解讀成安全警報、人體存在機率或醫療資訊。
 
 
-GitHub Actions workflow 會使用 Arduino-ESP32 4.0.0，對四種目標板編譯兩個範例。Host-side 單元測試涵蓋 I/Q 解碼、特徵擷取、正規化距離與指紋定位演算法。
+//這是英文版的開發文件，若欲參考繁體(正體)中文版，請跳至第 6 行。
+//This is the English version of the project, for an Traditional Chinese (Taiwanese) file version, please go strait to line 6 .
 
-CI 編譯通過是必要條件，但不能替代 ESP32-WROOM、ESP32-S3、ESP32-C3、ESP32-C6 四種實體板的燒錄與測試。本版不宣稱已完成四種硬體的實測。
 
-## 官方參考資料
+1. Project Overview
+ESP32CSIGAIN is an Arduino-ESP32 library for receiving and analyzing Wi-Fi Channel State Information (CSI). It uses Espressif's Wi-Fi CSI APIs to capture channel data, converts raw I/Q samples into subcarrier-amplitude features, and provides:
 
-- Espressif ESP-CSI：https://github.com/espressif/esp-csi
-- Espressif ESP-IDF Wi-Fi CSI 指南：https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-guides/wifi.html#wi-fi-channel-state-information
-- Espressif `esp_csi_gain_ctrl` 0.1.5：https://components.espressif.com/components/espressif/esp_csi_gain_ctrl
-- Arduino-ESP32 4.0.0（ESP-IDF 6.1.1）：https://github.com/espressif/arduino-esp32/releases/tag/4.0.0
+CSI frame reception and metadata access.
+I/Q, amplitude, and phase decoding.
+A 16-dimensional subcarrier-amplitude feature vector.
+A baseline-relative activity index.
+JSON serialization.
+Experimental 2D/3D CSI fingerprint positioning based on samples collected at known coordinates.
+This is an independent community library. It is not maintained or distributed by Espressif and does not implement Espressif's hardware GAIN/AGC component.
 
-## 授權
+2. Supported Targets and Version Baseline
+Item	v0.1.0 configuration
+Arduino core	Arduino-ESP32 4.0.0
+Underlying ESP-IDF	6.1.1
+Original ESP32	Targeted
+ESP32-S3	Targeted
+ESP32-C3	Targeted
+ESP32-C6	Targeted; uses a different CSI configuration layout
+Maximum stored CSI payload	612 bytes
+Callback queue depth	8 frames
+Feature dimensions	16
+Fingerprint capacity	32 samples in RAM
+A targeted chip means that the source contains a chip-specific implementation branch. It does not mean that every physical board has completed hardware validation. See COMPATIBILITY.md for the current verification status.
 
-Apache-2.0，詳見 `LICENSE`。
+3. Source Layout
+.
+├── src/
+│   ├── ESP32CSIGAIN.h
+│   ├── ESP32CSIGAIN.cpp
+│   ├── CSIMath.h
+│   ├── CSIMath.cpp
+│   ├── CSIPositionEstimator.h
+│   └── CSIPositionEstimator.cpp
+├── examples/
+│   ├── CSI_RawMonitor/
+│   │   └── CSI_RawMonitor.ino
+│   └── CSI_JSON_WebServer/
+│       └── CSI_JSON_WebServer.ino
+├── extras/
+│   ├── test_receiver_mock.cpp
+│   └── test_signal_math.cpp
+├── .github/
+│   └── workflows/
+│       ├── arduino-lint.yml
+│       └── arduino-compatibility.yml
+├── library.properties
+├── README.md
+├── ARCHITECTURE.md
+├── COMPATIBILITY.md
+└── CHANGELOG.md
+Module Responsibilities
+Module	Responsibility
+ESP32CSIGAIN	Wi-Fi CSI setup, callback, queue, frame management, calibration, activity index, Ping, and JSON
+CSIMath	Q/I decoding, amplitude/phase calculation, 16-bin feature extraction, distance, and activity scoring
+CSIPositionEstimator	Stores coordinate fingerprints and performs weighted k-nearest-neighbor matching
+CSI_RawMonitor	Streams CSI JSON to the serial monitor
+CSI_JSON_WebServer	HTTP JSON endpoint, status page, baseline calibration, and fingerprint capture
+extras/	Auxiliary test sources that are not part of the Arduino library compilation target
+Production library source and headers belong in src/. Examples belong in examples/. Do not keep duplicate library source/header files at the repository root; duplicates can cause maintenance divergence and Library Manager compliance problems.
+
+4. Data Pipeline
+Sketch connects Wi-Fi in STA mode
+             |
+             v
+ESP32CSIGAIN::begin()
+             |
+             v
+Configure and enable ESP-IDF Wi-Fi CSI
+             |
+             v
+Wi-Fi task callback
+  - optional BSSID filter
+  - copy metadata and bounded CSI bytes
+  - enqueue frame (queue depth: 8)
+             |
+             v
+ESP32CSIGAIN::update() in loop()
+  - dequeue frames
+  - decode I/Q
+  - calculate subcarrier amplitudes
+  - compress into 16 feature bins
+  - update baseline/activity score
+  - update latest frame
+             |
+       +-----+------+
+       |            |
+       v            v
+    toJson()   fingerprint estimator
+       |            |
+       v            v
+ HTTP / Serial   estimated X/Y/Z
+Callback Design Rules
+Espressif's CSI callback runs in the Wi-Fi task. The callback must therefore remain small and predictable:
+
+Validate pointers, payload length, and receiver state.
+Apply the configured Access Point BSSID filter.
+Copy required metadata and at most 612 bytes of CSI payload into a fixed-size structure.
+Send the frame to the FreeRTOS queue without blocking.
+Do not perform JSON serialization, network requests, blocking delays, large dynamic allocations, or full DSP analysis inside the callback. Perform processing from update(), called by the Arduino main loop.
+
+The queue depth is currently 8. Frames may be dropped if the main loop cannot keep up. Monitor the received, dropped, and invalid counters rather than assuming every received packet is processed.
+
+5. CSI Format and Signal Processing
+Raw I/Q Bytes
+For the supported ESP32, ESP32-S3, ESP32-C3, and ESP32-C6 byte-oriented CSI payloads, samples are stored as interleaved signed 8-bit values:
+
+Each subcarrier uses two bytes.
+The first byte is the imaginary component Q.
+The second byte is the real component I.
+Amplitude: (A = \sqrt{I^2 + Q^2})
+Phase: (\phi = \operatorname{atan2}(Q, I))
+When firstWordInvalid is true, the decoder skips the first two I/Q pairs (4 bytes). Do not reverse the Q/I order or interpret signed bytes as unsigned values.
+
+16-Dimensional Features
+extractFeatures() divides the usable subcarriers into 16 bins and stores the mean amplitude of each bin. This is a compressed signal representation, not raw CSI and not a human-pose feature set.
+
+Activity Index
+The activity index uses the per-bin means and standard deviations collected during calibration. It measures deviation from that baseline and smooths the result into an integer from 1 to 100.
+
+The 1–100 value is a relative activity index, not a probability or accuracy percentage.
+It is not a validated human-activity classifier.
+Recalibrate after changing the AP, channel, antenna, receiver position, or room layout.
+Keep the reference environment consistent during calibration.
+Fingerprint Positioning
+The estimator treats a 16-dimensional feature vector as a query, calculates normalized distances to samples recorded at known coordinates, and estimates X/Y/Z using a weighted result from up to five nearest neighbors.
+
+Each Receiver stores at most 32 samples.
+Samples are stored in RAM and are lost after reboot.
+2D positioning requires samples from multiple positions on the target plane.
+3D positioning requires samples at different heights and a consistent Z-axis definition.
+match_score_percent is a similarity score, not a probability.
+This method is not time-of-flight (ToF), angle-of-arrival (AoA), or geometric multilateration.
+6. Public API
+API	Description
+begin(config)	Enables CSI on an already started and connected Wi-Fi STA interface.
+end()	Stops Router Ping, disables CSI, and releases the queue.
+update()	Dequeues frames and updates analysis results; call continuously from loop().
+available()	Indicates whether a new frame is available.
+getLatestFrame(frame)	Copies the latest CSI frame and metadata.
+getLatestFeatures(float[16])	Copies the 16-dimensional feature vector.
+startCalibration(frames)	Collects a new baseline using the requested number of frames.
+isCalibrated()	Reports whether baseline calibration is complete.
+calibrationProgress()	Returns the number of calibration frames collected.
+activityPercent()	Returns the 1–100 relative activity index.
+startRouterPing(intervalMs)	Pings the Wi-Fi STA default IPv4 gateway to generate reply packets; minimum interval is 20 ms.
+stopRouterPing()	Stops the Ping session.
+captureFingerprint(x,y,z)	Stores the current feature vector with a known coordinate.
+estimatePosition(result,k)	Estimates coordinates using k-nearest-neighbor matching.
+clearFingerprints()	Clears fingerprints stored in RAM.
+fingerprintCount()	Returns the current fingerprint count.
+getStatistics(out)	Returns received, dropped, and invalid frame counters.
+lastError()	Returns the most recent error message.
+toJson(buffer,capacity,includeRawIq)	Serializes the current state as JSON; returns the output byte count on success or 0 on failure.
+Configuration Structure
+ESP32CSIGAINConfig (an alias of esp32csi::Config) currently contains:
+
+filterByAccessPoint: process only frames from the connected AP BSSID; defaults to true.
+accessPointBssid[6]: explicit BSSID; when all bytes are zero, the connected AP BSSID is read automatically.
+calibrationFrames: number of frames used for initial baseline calibration; defaults to 100.
+begin() does not configure the SSID or password. The sketch must connect to Wi-Fi before calling it.
+
+7. Build and Verification
+Arduino IDE
+Install Arduino-ESP32 4.0.0.
+Download this repository as a ZIP and install it through Arduino IDE's Add .ZIP Library command.
+Open either examples/CSI_RawMonitor/CSI_RawMonitor.ino or examples/CSI_JSON_WebServer/CSI_JSON_WebServer.ino.
+Enter the Wi-Fi SSID and password.
+Select the target ESP32 board, then compile and upload.
+Arduino CLI
+Install Arduino CLI and ESP32 core 4.0.0, then run the following commands from the repository root:
+
+arduino-cli compile --fqbn esp32:esp32:esp32 --library . examples/CSI_RawMonitor
+arduino-cli compile --fqbn esp32:esp32:esp32s3 --library . examples/CSI_RawMonitor
+arduino-cli compile --fqbn esp32:esp32:esp32c3 --library . examples/CSI_RawMonitor
+arduino-cli compile --fqbn esp32:esp32:esp32c6 --library . examples/CSI_RawMonitor
+
+arduino-cli compile --fqbn esp32:esp32:esp32 --library . examples/CSI_JSON_WebServer
+arduino-cli compile --fqbn esp32:esp32:esp32s3 --library . examples/CSI_JSON_WebServer
+arduino-cli compile --fqbn esp32:esp32:esp32c3 --library . examples/CSI_JSON_WebServer
+arduino-cli compile --fqbn esp32:esp32:esp32c6 --library . examples/CSI_JSON_WebServer
+GitHub Actions
+arduino-lint.yml: runs Arduino Library specification and Library Manager submission preflight checks.
+arduino-compatibility.yml: compiles both examples using Arduino-ESP32 4.0.0 across ESP32, S3, C3, and C6 targets.
+A successful CI compile only proves that the examples compile with the selected toolchain. It does not prove that CSI reception, router replies, activity detection, or positioning have been validated on physical hardware.
+
+Test Asset Note
+The two C++ files under extras/ are auxiliary test assets and are not Arduino library compilation units. To re-enable automated host-side tests, verify that the test programs, stub headers, and test runner paths are consistent. Do not claim that tests have passed merely because test source files are present.
+
+8. Development and Contribution Guidelines
+Keep production library source and headers in src/ only.
+Put user-facing examples in examples/<ExampleName>/.
+Do not keep duplicate source/header files or example copies at the repository root.
+Put non-library build assets in extras/ and ensure they are not treated as production library source.
+Keep the CSI callback short, non-blocking, and free of dynamic memory allocation when modifying it.
+When changing CSI configuration, check the IDF structure differences between ESP32/S3/C3 and C6 separately.
+When changing I/Q decoding, preserve signed-byte handling, Q-first ordering, and first-word-invalid behavior.
+Include reproducible tests for algorithm changes, documenting inputs, expected outputs, and limitations.
+Review README, CHANGELOG, and COMPATIBILITY whenever behavior changes.
+Do not describe software statistical normalization as Espressif hardware GAIN/AGC.
+9. Known Limitations and Security Notes
+Espressif's official esp_csi_gain_ctrl prebuilt component is not integrated; only software statistical normalization is provided.
+The current byte-oriented decoder does not support the 12-bit packed CSI format used by ESP32-C5/C61.
+Fingerprints are limited to 32 samples and stored only in RAM.
+A single Wi-Fi CSI link does not directly provide a person's absolute coordinates.
+The WebServer example has no authentication. Use it only on a trusted local network; do not expose it directly to the public internet.
+Do not interpret RSSI, the activity index, or the positioning similarity score as a security alarm, probability of human presence, or medical information.
+10. Version and License
+This document describes the v0.1.0 source and configuration baseline. The code is distributed under the Apache-2.0 license; see LICENSE for the full terms.
+10. 版本與授權
+本文件以 v0.1.0 的程式碼與設定為基準。程式碼依 Repository 中的 Apache-2.0 授權發布；詳細條款請閱讀 LICENSE。
+==================================================================================================
